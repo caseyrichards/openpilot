@@ -81,6 +81,11 @@ class CarInterface(CarInterfaceBase):
       # TODO: Durango 2020 may be able to steer to zero once above 38 kph
       ret.minSteerSpeed = 17.5  # m/s 17 on the way up, 13 on the way down once engaged.
 
+    # Steer-to-zero module (e.g. WP Mod) sends 0x4FF; EPS then allows steering at any speed
+    if 0x4FF in fingerprint[0]:
+      ret.flags |= ChryslerFlags.NO_MIN_STEERING_SPEED.value
+      ret.minSteerSpeed = 0
+
     ret.centerToFront = ret.wheelbase * 0.44
     if (0x62cc033 if candidate in CUSW_CARS else 0x2d0) in fingerprint[0]:
       ret.flags |= ChryslerFlags.HAS_BSM.value
