@@ -84,7 +84,7 @@ class CarInterface(CarInterfaceBase):
     # Steer-to-zero module (e.g. WP Mod) sends 0x4FF; EPS then allows steering at any speed
     if 0x4FF in fingerprint[0]:
       ret.flags |= ChryslerFlags.NO_MIN_STEERING_SPEED.value
-      ret.minSteerSpeed = 0
+      ret.minSteerSpeed = 0.
 
     ret.centerToFront = ret.wheelbase * 0.44
     if (0x62cc033 if candidate in CUSW_CARS else 0x2d0) in fingerprint[0]:
