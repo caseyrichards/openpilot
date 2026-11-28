@@ -18,6 +18,7 @@ class ChryslerFlags(IntFlag):
   # Detected flags
   HIGHER_MIN_STEERING_SPEED = 1
   HAS_BSM = 2  # blind spot monitoring
+  NO_MIN_STEERING_SPEED = 4  # steer-to-zero module detected (0x4FF on bus 0)
 
 
 @dataclass
