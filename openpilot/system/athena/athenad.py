@@ -1174,7 +1174,8 @@ def ws_manage(ws: WebSocket, end_event: threading.Event) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 2 if onroad else 3)
 
     # asleep, notice what wakes us sooner (and doorbell rings): until athena hears from us, it can't send to us
-    wait = 0.5 if sleeping else 5
+    # with a keepalive in flight, its ack can let the modem sleep: that's on a want_sleep at most this old
+    wait = 0.5 if sleeping or (keepalive is not None and keepalive.pending is not None) else 5
     if end_event.wait(min(wait, keepalive.next_due() if keepalive is not None else wait)):
       break
 
