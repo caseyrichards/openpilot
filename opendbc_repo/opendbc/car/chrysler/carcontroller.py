@@ -62,6 +62,10 @@ class CarController(CarControllerBase):
         if CS.out.vEgo < (self.CP.minSteerSpeed - 2.0):
           lkas_control_bit = False
 
+      # steer-to-zero module: LKAS bit simply follows openpilot's lateral state
+      if self.CP.flags & ChryslerFlags.NO_MIN_STEERING_SPEED:
+        lkas_control_bit = CC.latActive
+
       # EPS faults if LKAS re-enables too quickly
       lkas_control_bit = lkas_control_bit and (self.frame - self.last_lkas_falling_edge > 200)
 
