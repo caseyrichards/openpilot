@@ -13,8 +13,8 @@ class TestSleepKeepalive(OpenpilotTestCase):
     self.params = Params()
     self.params.put_bool("ModemSleep", True, block=True)
     athenad.send_queue = queue.PriorityQueue()
-    self.modem_awake = True
-    self.ka = athenad.SleepKeepalive(self.params, lambda: self.modem_awake)
+    self.modem_state: dict = {"sleep_capable": True, "sleep_allowed": False}
+    self.ka = athenad.SleepKeepalive(self.params, lambda: self.modem_state)
 
   def _sent(self) -> dict:
     _, _, data = athenad.send_queue.get(timeout=1)
@@ -35,7 +35,7 @@ class TestSleepKeepalive(OpenpilotTestCase):
     assert self.ka.update(want_sleep=True)
     msg = self._sent()
     assert msg["method"] == "keepalive"
-    assert msg["params"] == {"sleeping": True, "interval": athenad.KEEPALIVE_INTERVAL_S}
+    assert msg["params"] == {"sleeping": True, "interval": athenad.KEEPALIVE_INTERVAL_S, "doorbell": False}
     assert not self._modem_sleep()  # not before athena knows
 
     assert self._ack(msg)
@@ -79,13 +79,13 @@ class TestSleepKeepalive(OpenpilotTestCase):
     self.ka.update(want_sleep=True)
     self._ack(self._sent())
 
-    self.modem_awake = False
+    self.modem_state["sleep_allowed"] = True
     self.ka.update(want_sleep=False)
     assert not self._modem_sleep()
     assert athenad.send_queue.empty()  # athena would send into a link that can still sleep
     assert self.ka.next_due() < 1
 
-    self.modem_awake = True
+    self.modem_state["sleep_allowed"] = False
     now[0] += 1
     self.ka.update(want_sleep=False)
     assert self._sent()["params"]["sleeping"] is False
@@ -96,7 +96,7 @@ class TestSleepKeepalive(OpenpilotTestCase):
     self.ka.update(want_sleep=True)
     self._ack(self._sent())
 
-    self.modem_awake = False
+    self.modem_state["sleep_allowed"] = True
     self.ka.update(want_sleep=False)
     now[0] += athenad.KEEPALIVE_TIMEOUT_S + 1
     self.ka.update(want_sleep=False)
@@ -113,6 +113,46 @@ class TestSleepKeepalive(OpenpilotTestCase):
     assert not self._modem_sleep()
     self._ack(msg)
     assert not self._modem_sleep()
+
+  def _sleep(self, result=None):
+    self.ka.update(want_sleep=True)
+    msg = self._sent()
+    self._ack(msg, result)
+    return msg
+
+  def test_doorbell_url(self):
+    self._sleep({"sleeping": True, "doorbell": "/ws/doorbell/abc"})
+    assert self.params.get("ModemDoorbell") == athenad.ATHENA_HOST + "/ws/doorbell/abc"
+
+  def test_no_doorbell_from_athena(self):
+    self.params.remove("ModemDoorbell")
+    self._sleep()
+    assert self.params.get("ModemDoorbell") is None
+
+  def test_doorbell_opens(self):
+    self._sleep({"sleeping": True, "doorbell": "/ws/doorbell/abc"})
+    self.ka.update(want_sleep=True)
+    assert athenad.send_queue.empty()
+
+    # athena only rings it once it knows
+    self.modem_state.update(doorbell=True, doorbell_rings=0)
+    self.ka.update(want_sleep=True)
+    msg = self._sent()
+    assert msg["params"]["doorbell"] is True
+    self._ack(msg)
+    self.ka.update(want_sleep=True)
+    assert athenad.send_queue.empty()
+
+  def test_ring(self):
+    self.modem_state.update(doorbell=True, doorbell_rings=3)
+    self._sleep()
+    self.ka.update(want_sleep=True)
+    assert athenad.send_queue.empty()
+
+    self.modem_state["doorbell_rings"] = 4
+    self.ka.update(want_sleep=True)
+    # and it only keeps the connection alive now
+    assert self._sent()["params"] == {"sleeping": True, "interval": athenad.KEEPALIVE_DOORBELL_INTERVAL_S, "doorbell": True}
 
   def test_wake_while_sleep_pending(self):
     self.ka.update(want_sleep=True)
@@ -189,6 +229,7 @@ class TestSleepKeepalive(OpenpilotTestCase):
 
   def _run_ws_manage(self, mocker, modem_state: dict, network_type=log.DeviceState.NetworkType.cell4G) -> None:
     mocker.patch.object(athenad, "keepalive", self.ka)
+    self.modem_state = modem_state
     mocker.patch.object(athenad.HARDWARE, "get_modem_state", return_value=modem_state)
     mocker.patch.object(athenad.HARDWARE, "get_network_type", return_value=network_type)
     self.params.put_bool("IsOffroad", True, block=True)

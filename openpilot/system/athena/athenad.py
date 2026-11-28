@@ -59,7 +59,11 @@ RECONNECT_TIMEOUT_S = 70
 # Offroad, comma four's modem can sleep with LTE up, but it resets a connection that gets data while it's asleep. So
 # athenad tells athena it's sleeping, and keeps the connection alive itself with a keepalive every KEEPALIVE_INTERVAL_S;
 # athena then only sends it data right after hearing from it. Once athena acks that, ModemSleep lets AGNOS sleep the modem.
+# AGNOS can also keep a doorbell open for athena, on the modem's own TCP stack, which takes data while it sleeps:
+# athena rings it when it has something, and the keepalive goes out right away, instead of at the next interval. Then
+# the interval only has to keep the carrier's NAT and athena's load balancer from forgetting the connection.
 KEEPALIVE_INTERVAL_S = 30
+KEEPALIVE_DOORBELL_INTERVAL_S = 90
 KEEPALIVE_TIMEOUT_S = 10
 CELL_NETWORK_TYPES = (log.DeviceState.NetworkType.cell2G, log.DeviceState.NetworkType.cell3G,
                       log.DeviceState.NetworkType.cell4G, log.DeviceState.NetworkType.cell5G)
@@ -202,9 +206,9 @@ class SleepKeepalive:
   which hands it their acks, and ws_recv, which counts them like athena's pings."""
   ID_PREFIX = "keepalive-"
 
-  def __init__(self, params: Params, modem_awake: Callable[[], bool]):
+  def __init__(self, params: Params, modem_state: Callable[[], dict]):
     self._params = params
-    self._modem_awake = modem_awake  # AGNOS holds the modem's link awake, ModemSleep is off
+    self._modem_state = modem_state  # AGNOS's, see HARDWARE.get_modem_state
     self._lock = threading.Lock()
     self._ids = itertools.count()
     self.want_sleep = False
@@ -214,7 +218,14 @@ class SleepKeepalive:
     self.sent_at = 0.0
     self.woke_at = 0.0
     self.last_ack_ns = 0
+    self.doorbell_url = ""
+    self.doorbell = False  # AGNOS has the doorbell open, as last told to athena
+    self.rings: int | None = None
     self._set_modem_sleep(False)
+
+  @property
+  def interval(self) -> int:
+    return KEEPALIVE_DOORBELL_INTERVAL_S if self.doorbell else KEEPALIVE_INTERVAL_S
 
   def _set_modem_sleep(self, sleep: bool) -> None:
     self._params.put_bool("ModemSleep", sleep, block=True)
@@ -224,8 +235,10 @@ class SleepKeepalive:
     msg_id = f"{self.ID_PREFIX}{next(self._ids)}"
     self.pending = (msg_id, sleeping)
     self.sent_at = time.monotonic()
-    send_queue_push(dumps_call("keepalive", {"sleeping": sleeping, "interval": KEEPALIVE_INTERVAL_S}, request_id=msg_id),
-                    SEND_PRIORITY_HIGH)
+    params: dict = {"sleeping": sleeping, "interval": self.interval}
+    if sleeping:
+      params["doorbell"] = self.doorbell
+    send_queue_push(dumps_call("keepalive", params, request_id=msg_id), SEND_PRIORITY_HIGH)
 
   def update(self, want_sleep: bool) -> bool:
     """Called by ws_manage. Returns False if a keepalive went unanswered, and the connection is dead."""
@@ -243,14 +256,23 @@ class SleepKeepalive:
           cloudlog.event("athenad.keepalive.timeout", sleeping=self.sleeping)
           return False
         return True
+      state = self._modem_state()
       if not want_sleep and self.sleeping:
         # athena sends right away once it knows, so only after AGNOS holds the modem awake
-        if self._modem_awake() or now - self.woke_at > KEEPALIVE_TIMEOUT_S:
+        if state.get("sleep_allowed") is not True or now - self.woke_at > KEEPALIVE_TIMEOUT_S:
           self._send(False)
-        elif now - self.sent_at >= KEEPALIVE_INTERVAL_S:
+        elif now - self.sent_at >= self.interval:
           self._send(True)
-      elif want_sleep and (not self.sleeping or now - self.sent_at >= KEEPALIVE_INTERVAL_S):
-        self._send(True)
+      elif want_sleep:
+        # a ring: athena holds something for us, and sends it after our next message
+        rings = state.get("doorbell_rings")
+        rang = self.rings is not None and rings != self.rings
+        self.rings = rings
+        doorbell = state.get("doorbell") is True
+        changed = doorbell != self.doorbell
+        self.doorbell = doorbell
+        if not self.sleeping or rang or changed or now - self.sent_at >= self.interval:
+          self._send(True)
       return True
 
   def next_due(self) -> float:
@@ -260,7 +282,7 @@ class SleepKeepalive:
         return math.inf
       if self.sleeping and not self.want_sleep and self.pending is None:
         return 0.2  # waking, waiting for AGNOS
-      deadline = self.sent_at + (KEEPALIVE_TIMEOUT_S if self.pending else KEEPALIVE_INTERVAL_S)
+      deadline = self.sent_at + (KEEPALIVE_TIMEOUT_S if self.pending else self.interval)
       return max(0.0, deadline - time.monotonic())
 
   def handle_response(self, msg: dict) -> bool:
@@ -285,11 +307,16 @@ class SleepKeepalive:
       self._params.put("LastAthenaPingTime", self.last_ack_ns, block=True)
       if self.sleeping and self.want_sleep:
         self._set_modem_sleep(True)
+      path = result.get("doorbell")
+      if isinstance(path, str) and path.startswith("/") and ATHENA_HOST + path != self.doorbell_url:
+        self.doorbell_url = ATHENA_HOST + path
+        self._params.put("ModemDoorbell", self.doorbell_url, block=True)
       return True
 
   def stop(self) -> None:
     with self._lock:
       self._set_modem_sleep(False)
+      # the doorbell stays: it's of no use without this connection, but no cost either, and saves reopening it
 
 
 keepalive: SleepKeepalive | None = None
@@ -299,7 +326,7 @@ local_proxies: set[threading.Event] = set()  # end events of the running local p
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   global keepalive
   end_event = threading.Event()
-  keepalive = SleepKeepalive(Params(), lambda: HARDWARE.get_modem_state().get("sleep_allowed") is not True)
+  keepalive = SleepKeepalive(Params(), HARDWARE.get_modem_state)
 
   threads = [
     threading.Thread(target=ws_manage, args=(ws, end_event), name='ws_manage'),
@@ -1081,10 +1108,13 @@ def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
         Params().put("LastAthenaPingTime", last_ping, block=True)
     except WebSocketTimeoutException:
       # a sleeping device gets no pings, the acks of its keepalives stand in for them
+      timeout = RECONNECT_TIMEOUT_S
       if keepalive is not None:
         last_ping = max(last_ping, keepalive.last_ack_ns)
+        if keepalive.sleeping:
+          timeout = max(timeout, keepalive.interval + 2 * KEEPALIVE_TIMEOUT_S)
       ns_since_last_ping = int(time.monotonic() * 1e9) - last_ping
-      if ns_since_last_ping > RECONNECT_TIMEOUT_S * 1e9:
+      if ns_since_last_ping > timeout * 1e9:
         cloudlog.exception("athenad.ws_recv.timeout")
         end_event.set()
     except Exception:
@@ -1134,7 +1164,7 @@ def ws_manage(ws: WebSocket, end_event: threading.Event) -> None:
         #                         offroad, we can expect to time out in 30 + (10 * 3) = 60s
         # FIXME: TCP_USER_TIMEOUT is effectively 2x for some reason (32s), so it's mostly unused
         # sleeping, the keepalives find a dead connection, and TCP's would only wake the modem more often
-        idle = 7 if onroad else (4 * KEEPALIVE_INTERVAL_S if sleeping else 30)
+        idle = 7 if onroad else (4 * keepalive.interval if keepalive is not None and sleeping else 30)
         if sys.platform == 'linux':
           sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 16000 if onroad else 0)
           sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
@@ -1143,8 +1173,8 @@ def ws_manage(ws: WebSocket, end_event: threading.Event) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 7 if onroad else 10)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 2 if onroad else 3)
 
-    # asleep, notice what wakes us sooner: until athena knows, it can't send to us
-    wait = 1 if sleeping else 5
+    # asleep, notice what wakes us sooner (and doorbell rings): until athena hears from us, it can't send to us
+    wait = 0.5 if sleeping else 5
     if end_event.wait(min(wait, keepalive.next_due() if keepalive is not None else wait)):
       break
 
