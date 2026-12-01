@@ -181,10 +181,17 @@ class CarEvents:
 
     # we engage when pcm is active (rising edge)
     # enabling can optionally be blocked by the car interface
+    # MADS (chrysler): ACC main button (CS.accMainOn) is a second engagement edge.
+    # Main-off always disables; cruise cancel alone does not, so lateral stays on
+    # while ACC main is on even when the car's cruise is not set.
     if pcm_enable:
-      if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled and not CS.blockPcmEnable:
+      mads_enable = CS.accMainOn or CS.cruiseState.enabled
+      mads_enable_prev = CS_prev.accMainOn or CS_prev.cruiseState.enabled
+      main_on_rising = CS.accMainOn and not CS_prev.accMainOn
+      cruise_rising = CS.cruiseState.enabled and not CS_prev.cruiseState.enabled
+      if (main_on_rising or cruise_rising) and not CS.blockPcmEnable:
         events.add(EventName.pcmEnable)
-      elif not CS.cruiseState.enabled:
+      elif not mads_enable:
         events.add(EventName.pcmDisable)
 
     return events
